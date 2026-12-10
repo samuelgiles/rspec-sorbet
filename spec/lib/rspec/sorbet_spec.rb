@@ -168,6 +168,22 @@ module RSpec
         end
       end
 
+      describe "with an existing inline type error handler that takes options" do
+        let(:handler) { ->(_error, opts) { raise ArgumentError, opts[:kind] } }
+
+        before do
+          described_class.reset!(clear_existing: true)
+          T::Configuration.inline_type_error_handler = handler
+          described_class.allow_doubles!
+        end
+
+        include_context "with instance doubles"
+
+        specify do
+          expect { Greeter.new(my_person_double).greet }.to(raise_error(ArgumentError, "T.let"))
+        end
+      end
+
       describe "with an existing call validation error handler" do
         let(:handler) { proc { |_, _| raise ArgumentError, "foo" } }
 
@@ -273,6 +289,54 @@ module RSpec
           expect { T.let(my_double, String) }.not_to(raise_error)
           expect { T.let(my_non_verifying_double, String) }.not_to(raise_error)
           expect { T.let(my_non_verifying_double, DoubleMethodArgument) }.not_to(raise_error)
+        end
+      end
+
+      describe "type errors that doubles do not cause" do
+        include_context "with instance doubles"
+
+        class Collections
+          class << self
+            extend T::Sig
+
+            sig { params(tuple: [String, Person]).void }
+            def tuple(tuple); end
+
+            sig { params(shape: T.nilable({ person: Person })).void }
+            def shape(shape); end
+          end
+        end
+
+        class DoubleBooking
+          extend T::Sig
+
+          sig { params(guest: Person).void }
+          def initialize(guest); end
+        end
+
+        specify "inline types" do
+          subject
+          expect { T.let([my_person], T::Set[Person]) }.to(raise_error(TypeError))
+          expect { T.let([my_person_double, another_person], Person) }.to(raise_error(TypeError))
+          expect { T::Utils.check_type_recursive!([my_person_double, "Sam"], T::Array[Person]) }.to(raise_error(TypeError))
+          expect { T::Utils.check_type_recursive!([my_person_double], T::Array[Person]) }.not_to(raise_error)
+          expect { T::Utils.check_type_recursive!([{ "Steph" => my_person_double }], T::Array[T::Hash[String, Person]]) }
+            .not_to(raise_error)
+        end
+
+        specify "method signatures" do
+          subject
+          expect { Greeter.new([my_person_double]) }.to(raise_error(TypeError))
+          expect { Greeter.new({ person: my_person_double }) }.to(raise_error(TypeError))
+          expect { DoubleBooking.new("Sam") }.to(raise_error(TypeError))
+          expect { Collections.tuple(["Sam", my_person_double]) }.not_to(raise_error)
+          expect { Collections.shape({ person: my_person_double }) }.not_to(raise_error)
+        end
+
+        it "does not call a stubbed is_a? on doubles" do
+          allow(my_person_double).to(receive(:is_a?).with(Person).and_return(false))
+          subject
+          expect { Collections.tuple(["Sam", my_person_double]) }.not_to(raise_error)
         end
       end
     end
