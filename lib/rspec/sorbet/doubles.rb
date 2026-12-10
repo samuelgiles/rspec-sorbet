@@ -18,8 +18,8 @@ module RSpec
         self.existing_inline_type_error_handler = T::Configuration.instance_variable_get(
           :@inline_type_error_handler,
         )
-        T::Configuration.inline_type_error_handler = proc do |error|
-          inline_type_error_handler(error)
+        T::Configuration.inline_type_error_handler = proc do |error, opts|
+          inline_type_error_handler(error, opts)
         end
 
         self.existing_call_validation_error_handler = T::Configuration.instance_variable_get(
@@ -55,7 +55,7 @@ module RSpec
 
       private
 
-      sig { returns(T.nilable(T.proc.params(signature: Exception).void)) }
+      sig { returns(T.nilable(Proc)) }
       attr_accessor :existing_inline_type_error_handler
 
       sig { returns(T.nilable(T.proc.params(signature: T.untyped, opts: T::Hash[T.untyped, T.untyped]).void)) }
@@ -76,10 +76,12 @@ module RSpec
         @existing_call_validation_error_handler.call(signature, opts)
       end
 
-      sig { params(error: Exception).void }
-      def inline_type_error_handler(error)
+      sig { params(error: Exception, opts: T::Hash[T.untyped, T.untyped]).void }
+      def inline_type_error_handler(error, opts)
         case error
         when TypeError
+          raise error if fails_with_doubles_allowed?(opts)
+
           message = error.message
           return if unable_to_check_type_for_message?(message)
 
@@ -111,7 +113,11 @@ module RSpec
           raise error
         end
 
-        existing_inline_type_error_handler&.call(error)
+        handler = existing_inline_type_error_handler
+        return unless handler
+
+        # Like `T::Configuration`, only pass `opts` to handlers that take them.
+        handler.arity == 1 ? handler.call(error) : handler.call(error, opts)
       end
 
       sig { params(message: String).returns(T::Boolean) }
@@ -135,12 +141,67 @@ module RSpec
         message.match?(TYPED_ARRAY_MESSAGE)
       end
 
+      # Matches every test double with `===`, as specs can stub a double's `is_a?`.
+      # Its sigs are static-only, as older sorbet-runtime versions lack `T.anything` and some of these methods.
+      class DoubleType < T::Types::Base
+        T::Sig::WithoutRuntime.sig { override.returns(String) }
+        def name
+          "RSpec::Mocks::TestDouble"
+        end
+
+        T::Sig::WithoutRuntime.sig { override.params(obj: T.anything).returns(T::Boolean) }
+        def valid?(obj)
+          # There are no doubles before `rspec-mocks` loads, so don't make RSpec autoload it here.
+          return false unless defined?(RSpec::Mocks::TestDouble)
+
+          RSpec::Mocks::TestDouble === obj
+        end
+
+        T::Sig::WithoutRuntime.sig { override.void }
+        def build_type; end
+
+        T::Sig::WithoutRuntime.sig { override.void }
+        def build_lazy_fields; end
+      end
+
+      DOUBLE_TYPE = T.let(DoubleType.new, DoubleType)
+
+      sig { params(opts: T::Hash[T.untyped, T.untyped]).returns(T::Boolean) }
+      def fails_with_doubles_allowed?(opts)
+        type = opts[:type]
+        return false if type.nil?
+
+        value = opts[:value]
+        allowed = allowing_doubles(T::Utils.coerce(type))
+        # Sorbet only checks `T::Utils.check_type_recursive!` recursively.
+        opts[:kind] == "T.check_type_recursive!" ? !allowed.recursively_valid?(value) : !allowed.valid?(value)
+      end
+
+      sig { params(type: T::Types::Base).returns(T::Types::Base) }
+      def allowing_doubles(type)
+        allowed = case type
+        when T::Types::Union
+          T::Types::Union.new(type.types.map { |member| allowing_doubles(member) })
+        when T::Types::FixedArray
+          T::Types::FixedArray.new(type.types.map { |member| allowing_doubles(member) })
+        when T::Types::FixedHash
+          T::Types::FixedHash.new(type.types.transform_values { |member| allowing_doubles(member) })
+        when T::Types::TypedHash
+          T::Types::TypedHash.new(keys: allowing_doubles(type.keys), values: allowing_doubles(type.values))
+        when T::Types::TypedEnumerable
+          T::Types::Intersection.new([type.underlying_class, T::Types::TypedEnumerable.new(allowing_doubles(type.type))])
+        else
+          type
+        end
+        T::Types::Union.new([DOUBLE_TYPE, allowed])
+      end
+
       sig { params(signature: T.untyped, opts: T::Hash[T.untyped, T.untyped]).void }
       def call_validation_error_handler(signature, opts)
         should_raise = true
 
         message = opts.fetch(:pretty_message, opts.fetch(:message, ""))
-        if message.match?(VERIFYING_DOUBLE_OR_DOUBLE)
+        if message.match?(VERIFYING_DOUBLE_OR_DOUBLE) && !fails_with_doubles_allowed?(opts)
           typing = opts[:type]
           value = opts[:value].is_a?(Array) ? opts[:value].first : opts[:value]
           target = value.instance_variable_get(:@doubled_module)&.target
